@@ -5714,6 +5714,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
                                 f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8 || f_i8.gu_type == 7) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42 || f_i8.d_type == 23 ||
+                                f_i8.d_type == 21 || f_i8.d_type == 18 || f_i8.d_type == 22 ||
                                 f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8 || f_i8.d_type == 7) &&
                                f_i8.n_ff >= 256 && f_i8.n_ff % 256 == 0 &&
                                f_i8.n_embd >= 256 && f_i8.n_embd % 256 == 0);

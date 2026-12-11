@@ -6601,7 +6601,7 @@ template <int TD, int LN>
 bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
-    if constexpr (!(TD == 20 || TD == 21 || TD == 42) || LN != 8) { return false; }
+    if constexpr (!(TD == 18 || TD == 20 || TD == 21 || TD == 22 || TD == 42) || LN != 8) { return false; }
     else {
         if (!iq_fast_on(TD)) return false;
         constexpr int ROWS = (256 / LN) * kIqFastRows;

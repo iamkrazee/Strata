@@ -553,12 +553,106 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
     });
 }
 
+// Clamped IQ3_S / IQ3_XXS / IQ2_S superblock & sub-block decoders shared between launch_dn and launch_dn_wg.
+template <int F>
+SYCL_ESIMD_FUNCTION inline void load_iq_sb_clamped(const uint8_t* We, simd<uint32_t, 16> ro, uint32_t lim, int sb,
+                                                   simd<float, 16>& d, simd<uint32_t, 16>& w0, simd<uint32_t, 16>& w1,
+                                                   simd<uint32_t, 16>& w2, simd<uint32_t, 16>& w3) {
+    const uint32_t P = (uint32_t) sb * blk_bytes<F>();
+    d = half_of(ld16(We, ro + P));
+    if constexpr (F == T_IQ3S) {
+        w0 = ld32c(We, ro + (P + 106u), lim);
+        w1 = ld32c(We, ro + (P + 66u), lim);
+        w2 = ld32c(We, ro + (P + 70u), lim);
+    } else if constexpr (F == T_IQ2S) {
+        w0 = ld32c(We, ro + (P + 74u), lim);
+        w1 = ld32c(We, ro + (P + 78u), lim);
+        w2 = ld32c(We, ro + (P + 66u), lim);
+        w3 = ld32c(We, ro + (P + 70u), lim);
+    }
+}
+template <int F, bool USE_SLM>
+SYCL_ESIMD_FUNCTION inline void decode_iq_ib_clamped(const uint8_t* We, simd<uint32_t, 16> ro, uint32_t lim,
+                                                     const uint32_t* T, int sb, int ib, simd<float, 16> d,
+                                                     simd<uint32_t, 16> w0, simd<uint32_t, 16> w1,
+                                                     simd<uint32_t, 16> w2, simd<uint32_t, 16> w3,
+                                                     simd<uint32_t, 128>& fr0, simd<uint32_t, 128>& fr1,
+                                                     simd<float, 16>& sw0, simd<float, 16>& sw1) {
+    (void) T;
+    const uint32_t P = (uint32_t) sb * blk_bytes<F>();
+    auto tgather = [&](uint32_t off, simd<uint32_t, 16> boff) {
+        if constexpr (USE_SLM) { (void) off; return slm_gather<uint32_t, 16>(boff); }
+        else return gather<uint32_t, 16>(T + off, boff);
+    };
+    if constexpr (F == T_IQ3S) {
+        simd<uint32_t, 16> q0 = ld32c(We, ro + (P + 2u + 8u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> q1 = ld32c(We, ro + (P + 6u + 8u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> sg = ld32c(We, ro + (P + 74u + 4u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> qhv = (((ib < 4) ? w1 : w2) >> (8 * (ib & 3))) & 0xffu;
+        simd<uint32_t, 16> scn = ((w0 >> (8 * (ib >> 1))) >> (4 * (ib & 1))) & 0xfu;
+        sw0 = d * simd<float, 16>(simd<int, 16>(scn * 2u + 1u));
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            simd<uint32_t, 16> qsw = r < 4 ? q0 : q1;
+            simd<uint32_t, 16> idx = ((qsw >> (8 * (r & 3))) & 0xffu) | (((qhv >> r) & 1u) << 8);
+            simd<uint32_t, 16> g = tgather(O_IQ3S, idx << 2);
+            simd<uint32_t, 16> nib = ((sg >> (8 * (r >> 1))) >> (4 * (r & 1))) & 0xfu;
+            fr0.template select<16, 1>(16 * r) = apply_signs(g, nib);
+        }
+    } else if constexpr (F == T_IQ3XXS) {
+        simd<uint32_t, 16> q0 = ld32c(We, ro + (P + 2u + 8u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> q1 = ld32c(We, ro + (P + 6u + 8u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> aux = ld32c(We, ro + (P + 66u + 4u * (uint32_t) ib), lim);
+        sw0 = d * simd<float, 16>(simd<int, 16>((aux >> 28) * 2u + 1u)) * 0.25f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            simd<uint32_t, 16> sboff = ((aux >> (7 * il)) & 127u) << 2;
+            if constexpr (USE_SLM) sboff += 1024u;
+            simd<uint32_t, 16> sbyte = tgather(O_KSIGNS, sboff);
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int r = 2 * il + hh;
+                simd<uint32_t, 16> qsw = r < 4 ? q0 : q1;
+                simd<uint32_t, 16> idx = (qsw >> (8 * (r & 3))) & 0xffu;
+                simd<uint32_t, 16> g = tgather(O_IQ3XXS, idx << 2);
+                fr0.template select<16, 1>(16 * r) = apply_signs(g, (sbyte >> (4 * hh)) & 0xfu);
+            }
+        }
+    } else if constexpr (F == T_IQ2S) {
+        simd<uint32_t, 16> idw = ld32c(We, ro + (P + 2u + 4u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> sgw = ld32c(We, ro + (P + 34u + 4u * (uint32_t) ib), lim);
+        simd<uint32_t, 16> qhb = (((ib < 4) ? w2 : w3) >> (8 * (ib & 3))) & 0xffu;
+        simd<uint32_t, 16> scb = (((ib < 4) ? w0 : w1) >> (8 * (ib & 3))) & 0xffu;
+        sw0 = d * simd<float, 16>(simd<int, 16>((scb & 0xfu) * 2u + 1u)) * 0.125f;
+        sw1 = d * simd<float, 16>(simd<int, 16>((scb >> 4) * 2u + 1u)) * 0.125f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            simd<uint32_t, 16> idx = ((idw >> (8 * il)) & 0xffu) | ((qhb << (8 - 2 * il)) & 0x300u);
+            simd<uint32_t, 16> gl = tgather(O_IQ2S, idx << 3);
+            simd<uint32_t, 16> gh = tgather(O_IQ2S, (idx << 3) + 4u);
+            simd<uint32_t, 16> sbyte = (sgw >> (8 * il)) & 0xffu;
+            simd<uint32_t, 16> vl = apply_signs(gl, sbyte & 0xfu);
+            simd<uint32_t, 16> vh = apply_signs(gh, sbyte >> 4);
+            if (il < 2) {
+                fr0.template select<16, 1>(16 * (2 * il)) = vl;
+                fr0.template select<16, 1>(16 * (2 * il + 1)) = vh;
+            } else {
+                fr1.template select<16, 1>(16 * (2 * il)) = vl;
+                fr1.template select<16, 1>(16 * (2 * il + 1)) = vh;
+            }
+        }
+        fr0.template select<64, 1>(64) = 0u;
+        fr1.template select<64, 1>(0) = 0u;
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ down
 template <int F, int MT, int G>
 void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<G>};
     constexpr bool IS_KQ = (F == T_Q4K || F == T_Q5K || F == T_Q6K || F == T_Q8_0 || F == T_Q5_1);
-    constexpr int NS = (F == T_Q6K) ? 2 : 1;
+    constexpr bool IS_IQ_GRID = (F == T_IQ3S || F == T_IQ3XXS || F == T_IQ2S);
+    constexpr int NS = (F == T_IQ2S || F == T_Q6K) ? 2 : 1;
     constexpr bool HAS_MIN = (F == T_Q4K || F == T_Q5K || F == T_Q5_1);
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         h.parallel_for<TagDn<F, MT, G>>(sycl::range<2>((size_t) nrowblocks, (size_t) a.ntiles), props, [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
@@ -577,7 +671,7 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
             simd<float, 128 * MT> acc = 0.f;
             const int* Xi = reinterpret_cast<const int*>(a.Xq);
             simd<float, 16> d_sb = 0.f, dmin_sb = 0.f;
-            simd<uint32_t, 16> w0_sb = 0, w1_sb = 0, w2_sb = 0;
+            simd<uint32_t, 16> w0_sb = 0, w1_sb = 0, w2_sb = 0, w3_sb = 0;
             simd<uint32_t, 128> qh_sb = 0, qs_pair = 0;
             for (int kb = 0; kb < ((a.dbg & 8) ? 0 : a.nkb); ++kb) {
                 simd<float, 16> sw0 = 1.f, sw1 = 1.f, mw0 = 0.f;
@@ -587,6 +681,10 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                         const int sb = kb >> 3, ib = kb & 7;
                         if (ib == 0) load_kq_sb<F>(We, ro, a.lim, sb, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb);
                         decode_kq_ib<F>(We, ro, a.lim, sb, ib, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0);
+                    } else if constexpr (IS_IQ_GRID) {
+                        const int sb = kb >> 3, ib = kb & 7;
+                        if (ib == 0) load_iq_sb_clamped<F>(We, ro, a.lim, sb, d_sb, w0_sb, w1_sb, w2_sb, w3_sb);
+                        decode_iq_ib_clamped<F, false>(We, ro, a.lim, T, sb, ib, d_sb, w0_sb, w1_sb, w2_sb, w3_sb, fr0, fr1, sw0, sw1);
                     } else if constexpr (F == T_IQ4XS) {
                         const int sb = kb >> 3, ib = kb & 7;
                         const uint32_t P = (uint32_t) sb * 136u;
@@ -959,7 +1057,8 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
     using L = WgLayout<F, MT>;
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<G>};
     constexpr bool IS_KQ = (F == T_Q4K || F == T_Q5K || F == T_Q6K || F == T_Q8_0 || F == T_Q5_1);
-    constexpr int NS = (F == T_Q6K) ? 2 : 1;
+    constexpr bool IS_IQ_GRID = (F == T_IQ3S || F == T_IQ3XXS || F == T_IQ2S);
+    constexpr int NS = (F == T_IQ2S || F == T_Q6K) ? 2 : 1;
     constexpr bool HAS_MIN = (F == T_Q4K || F == T_Q5K || F == T_Q5_1);
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         h.parallel_for<TagDnW<F, MT, G>>(sycl::nd_range<2>(sycl::range<2>((size_t) nrowblocks, (size_t) a.ntiles), sycl::range<2>(1, WGT)), props,
@@ -976,7 +1075,20 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
             const uint32_t* T = a.tab;
             (void) T;
             const int* Xi = reinterpret_cast<const int*>(a.Xq);
-            if constexpr (F == T_IQ4NL || F == T_IQ4XS || F == T_Q2_0) {
+            if constexpr (F == T_IQ3S) {
+#pragma unroll
+                for (int k = 0; k < tab_bytes<F>() / WGT / 64; ++k)
+                    slm_block_store<uint32_t, 16>(lt * (tab_bytes<F>() / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ3S + (lt * (tab_bytes<F>() / WGT) + 64 * k) / 4, kAl16), kAl16);
+            } else if constexpr (F == T_IQ3XXS) {
+#pragma unroll
+                for (int k = 0; k < 1024 / WGT / 64; ++k)
+                    slm_block_store<uint32_t, 16>(lt * (1024 / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ3XXS + (lt * (1024 / WGT) + 64 * k) / 4, kAl16), kAl16);
+                slm_block_store<uint32_t, 16>(1024 + lt * (512 / WGT), block_load<uint32_t, 16>(T + O_KSIGNS + lt * (512 / WGT) / 4, kAl16), kAl16);
+            } else if constexpr (F == T_IQ2S) {
+#pragma unroll
+                for (int k = 0; k < tab_bytes<F>() / WGT / 64; ++k)
+                    slm_block_store<uint32_t, 16>(lt * (tab_bytes<F>() / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ2S + (lt * (tab_bytes<F>() / WGT) + 64 * k) / 4, kAl16), kAl16);
+            } else if constexpr (F == T_IQ4NL || F == T_IQ4XS || F == T_Q2_0) {
                 constexpr uint32_t TOFF = (F == T_Q2_0) ? O_Q2 : O_IQ4;
 #pragma unroll
                 for (int k = 0; k < tab_bytes<F>() / WGT / 64; ++k)
@@ -992,13 +1104,15 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
             if (nchunks > 0) { LOAD_CHUNK(0); STORE_CHUNK(0); }
             barrier();
             simd<float, 16> d_sb = 0.f, dmin_sb = 0.f;
-            simd<uint32_t, 16> w0_sb = 0, w1_sb = 0, w2_sb = 0;
+            simd<uint32_t, 16> w0_sb = 0, w1_sb = 0, w2_sb = 0, w3_sb = 0;
             simd<uint32_t, 128> qh_sb = 0, qs_pair = 0;
             for (int c = 0; c < nchunks; ++c) {
                 const int stage_off = L::TB + (c & 1) * L::STAGE;
                 if (c + 1 < nchunks) { LOAD_CHUNK(c + 1); }
                 if constexpr (IS_KQ) {
                     if ((c & 1) == 0) load_kq_sb<F>(We, ro, a.lim, c >> 1, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb);
+                } else if constexpr (IS_IQ_GRID) {
+                    if ((c & 1) == 0) load_iq_sb_clamped<F>(We, ro, a.lim, c >> 1, d_sb, w0_sb, w1_sb, w2_sb, w3_sb);
                 } else if constexpr (F == T_IQ4XS) {
                     if ((c & 1) == 0) {
                         const uint32_t P = (uint32_t) (c >> 1) * 136u;
@@ -1015,6 +1129,8 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                     if (!(a.dbg & 1)) {
                         if constexpr (IS_KQ) {
                             decode_kq_ib<F>(We, ro, a.lim, kb >> 3, kb & 7, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0);
+                        } else if constexpr (IS_IQ_GRID) {
+                            decode_iq_ib_clamped<F, true>(We, ro, a.lim, T, kb >> 3, kb & 7, d_sb, w0_sb, w1_sb, w2_sb, w3_sb, fr0, fr1, sw0, sw1);
                         } else if constexpr (F == T_IQ4XS) {
                             const int sb = kb >> 3, ib = kb & 7;
                             const uint32_t P = (uint32_t) sb * 136u;
@@ -1425,7 +1541,8 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
           const float* dh, float* Dm, void* stream) {
     if (lo.n == 0 || lo.tile0[lo.n] == 0) return true;
     const bool ok_iq = (d_type == T_IQ4NL || d_type == T_Q2_0) ||
-                       (strata::core::kCompiledGeometry.n_embd != 2560 && d_type == T_IQ4XS);
+                       (strata::core::kCompiledGeometry.n_embd != 2560 &&
+                        (d_type == T_IQ4XS || d_type == T_IQ3S || d_type == T_IQ3XXS || d_type == T_IQ2S));
     const bool ok_kq = strata::core::kCompiledGeometry.n_embd != 2560 &&
                        (d_type == T_Q4K || d_type == T_Q5K || d_type == T_Q6K || d_type == T_Q8_0 || d_type == T_Q5_1);
     if ((!ok_iq && !ok_kq) || n_ff % block_vals_of(d_type) != 0 || n_embd % 16 != 0 || (down_off & 3) != 0 ||
@@ -1447,13 +1564,15 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
     const int rb = fill_args_mt(a, lo, mt);
     return dispatch_mt(mt, [&](auto mtc) {
         constexpr int MT = decltype(mtc)::value;
-        const bool wg_ok = wg_for() && a.nkb % 4 == 0 && a.ntiles % WGT == 0 &&
+        const bool wg_ok = wg_for() && d_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0 &&
                            (ok_iq || d_type == T_Q5_1 || d_type == T_Q8_0 || n_ff % 256 == 0);
         if (wg_ok) {
             if (d_type == T_IQ4NL) launch_dn_wg<T_IQ4NL, MT, 256>(q, a, rb);
             else if (d_type == T_Q2_0) launch_dn_wg<T_Q2_0, MT, 256>(q, a, rb);
             else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
                 if (d_type == T_IQ4XS) launch_dn_wg<T_IQ4XS, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ3S) launch_dn_wg<T_IQ3S, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ3XXS) launch_dn_wg<T_IQ3XXS, MT, 256>(q, a, rb);
                 else if (d_type == T_Q4K) launch_dn_wg<T_Q4K, MT, 256>(q, a, rb);
                 else if (d_type == T_Q5K) launch_dn_wg<T_Q5K, MT, 256>(q, a, rb);
                 else if (d_type == T_Q6K) launch_dn_wg<T_Q6K, MT, 256>(q, a, rb);
@@ -1465,6 +1584,9 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
             else if (d_type == T_Q2_0) launch_dn<T_Q2_0, MT, 128>(q, a, rb);
             else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
                 if (d_type == T_IQ4XS) launch_dn<T_IQ4XS, MT, 128>(q, a, rb);
+                else if (d_type == T_IQ3S) launch_dn<T_IQ3S, MT, 128>(q, a, rb);
+                else if (d_type == T_IQ3XXS) launch_dn<T_IQ3XXS, MT, 128>(q, a, rb);
+                else if (d_type == T_IQ2S) launch_dn<T_IQ2S, MT, 128>(q, a, rb);
                 else if (d_type == T_Q4K) launch_dn<T_Q4K, MT, 128>(q, a, rb);
                 else if (d_type == T_Q5K) launch_dn<T_Q5K, MT, 128>(q, a, rb);
                 else if (d_type == T_Q6K) launch_dn<T_Q6K, MT, 128>(q, a, rb);
@@ -1476,6 +1598,9 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
             else if (d_type == T_Q2_0) launch_dn<T_Q2_0, MT, 256>(q, a, rb);
             else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
                 if (d_type == T_IQ4XS) launch_dn<T_IQ4XS, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ3S) launch_dn<T_IQ3S, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ3XXS) launch_dn<T_IQ3XXS, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ2S) launch_dn<T_IQ2S, MT, 256>(q, a, rb);
                 else if (d_type == T_Q4K) launch_dn<T_Q4K, MT, 256>(q, a, rb);
                 else if (d_type == T_Q5K) launch_dn<T_Q5K, MT, 256>(q, a, rb);
                 else if (d_type == T_Q6K) launch_dn<T_Q6K, MT, 256>(q, a, rb);
