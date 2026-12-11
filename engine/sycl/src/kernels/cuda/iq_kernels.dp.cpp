@@ -6601,7 +6601,7 @@ template <int TD, int LN>
 bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
-    if constexpr (!(TD == 20 || TD == 42) || LN != 8) { return false; }
+    if constexpr (!(TD == 20 || TD == 21 || TD == 42) || LN != 8) { return false; }
     else {
         if (!iq_fast_on(TD)) return false;
         constexpr int ROWS = (256 / LN) * kIqFastRows;
@@ -6805,7 +6805,7 @@ void launch_gu(dpct::dim3 grid, dpct::queue_ptr s,
 #if !STRATA_GRID_SLM
         static const bool reuse = strata::bm_default_on("STRATA_IQ3S_GU_ROW_REUSE", s->get_device());
         if (reuse && !g_old_kernels && !g_split_multi && gu_lanes() == 8 &&
-            L.n_embd == 2560 && L.n_ff == 640 &&
+            L.n_embd % 256 == 0 &&
             strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
             static const bool logged = [] {
                 std::fprintf(stderr, "strata: IQ3_S two-row GU reuse enabled (8 lanes, SIMD16, direct activation reads)\n");
@@ -7327,9 +7327,10 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     }
     // The previously byte-checked public XMX implementation, real format21 only.
     if (t == 21 && !g_old_kernels && ncols >= 1 && ncols <= 8 && n_out >= 1 &&
-        ((n_in == 2560 && n_out <= 12288) || (n_in == 6144 && n_out <= 2560)) &&
+        ((n_in == 2048 && n_out <= 12288) || (n_in == 2560 && n_out <= 12288) || (n_in == 6144 && n_out <= 2560)) &&
         strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
-        if (n_in == 2560) iq3_public_xmx_T<10>(ncols, W, X, y, n_out, s);
+        if (n_in == 2048) iq3_public_xmx_T<8>(ncols, W, X, y, n_out, s);
+        else if (n_in == 2560) iq3_public_xmx_T<10>(ncols, W, X, y, n_out, s);
         else iq3_public_xmx_T<24>(ncols, W, X, y, n_out, s);
         check("iq_mmvq");
         return;
