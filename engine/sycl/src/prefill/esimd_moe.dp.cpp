@@ -461,7 +461,7 @@ struct GArgs {
 // The Qwen4 device plan already contains the pointers and row starts. Passing
 // the 16-expert host arrays as well costs registers in the 64-row kernels.
 template <int F, bool Gate> struct Qwen4Args {
-    static_assert(F == T_IQ4XS || F == T_Q4K || F == T_Q2_0);
+    static_assert(F == T_IQ4XS || F == T_Q4K || F == T_Q2_0 || F == T_IQ3S || F == T_IQ3XXS);
     const int8_t* Xq;
     const float* dx;
     float* Y;
@@ -2204,7 +2204,7 @@ bool device_project_all(int gu_type, int d_type,
     // Only resident Qwen4 on Battlemage uses this path. Keep short windows,
     // non-work-group kernels and the debug modes on the existing implementation.
     auto ok_fused = [&](int t) {
-        return t == T_IQ4XS || t == T_Q4K || (kq_i8_enabled() && t == T_Q2_0);
+        return t == T_IQ4XS || t == T_Q4K || t == T_IQ3S || t == T_IQ3XXS || (kq_i8_enabled() && t == T_Q2_0);
     };
     const bool fused = strata::core::kCompiledGeometry.n_embd == 2048 &&
                        fuse && n_experts == 256 && n_embd == 2048 && n_ff == 512 && mt == 8 &&
@@ -2415,6 +2415,8 @@ bool device_project_all(int gu_type, int d_type,
             });
             auto* packed = reinterpret_cast<uint32_t*>(ws.hq);
             if (gu_type == T_IQ4XS) launch_gu_wg<T_IQ4XS, 8, 256, true>(q, a, max_rb, packed, ws.dh);
+            else if (gu_type == T_IQ3S) launch_gu_wg<T_IQ3S, 8, 256, true>(q, a, max_rb, packed, ws.dh);
+            else if (gu_type == T_IQ3XXS) launch_gu_wg<T_IQ3XXS, 8, 256, true>(q, a, max_rb, packed, ws.dh);
             else if (gu_type == T_Q2_0) launch_gu_wg<T_Q2_0, 8, 256, true>(q, a, max_rb, packed, ws.dh);
             else launch_gu_wg<T_Q4K, 8, 256, true>(q, a, max_rb, packed, ws.dh);
         } else dispatch_mt(mt, [&](auto mtc) {
@@ -2526,6 +2528,8 @@ bool device_project_all(int gu_type, int d_type,
         const bool use_wg = (wg_for() || d_type == T_Q3K) && d_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
         if (fused) {
             if (d_type == T_IQ4XS) launch_dn_wg<T_IQ4XS, 8, 256, true>(q, a, max_rb);
+            else if (d_type == T_IQ3S) launch_dn_wg<T_IQ3S, 8, 256, true>(q, a, max_rb);
+            else if (d_type == T_IQ3XXS) launch_dn_wg<T_IQ3XXS, 8, 256, true>(q, a, max_rb);
             else if (d_type == T_Q2_0) launch_dn_wg<T_Q2_0, 8, 256, true>(q, a, max_rb);
             else launch_dn_wg<T_Q4K, 8, 256, true>(q, a, max_rb);
         } else dispatch_mt(mt, [&](auto mtc) {
