@@ -5851,7 +5851,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         };
                         auto ok_dn_t = [kq_i8](int t) {
                             return t == 12 || t == 13 || t == 14 || t == 23 || t == 8 || t == 7 ||
-                                   t == 20 || t == 42 ||
+                                   t == 20 || t == 42 || t == 21 || t == 18 || t == 22 ||
                                    (kq_i8 && (t == 10 || t == 11));
                         };
                         if (f.tail_off || (f.up_off & 3) || (f.down_off & 3) ||

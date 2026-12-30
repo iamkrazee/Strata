@@ -2187,7 +2187,7 @@ bool device_project_all(int gu_type, int d_type,
     };
     auto ok_dn = [&](int t) {
         return t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_IQ4XS || t == T_Q8_0 || t == T_Q5_1 ||
-               t == T_IQ4NL || t == T_Q2_0 ||
+               t == T_IQ4NL || t == T_Q2_0 || t == T_IQ3S || t == T_IQ3XXS || t == T_IQ2S ||
                (kq_i8_enabled() && (t == T_Q2K || t == T_Q3K));
     };
     if (!ok_gu(gu_type) || !ok_dn(d_type)) return false;
@@ -2523,7 +2523,7 @@ bool device_project_all(int gu_type, int d_type,
         a.dev_rb0 = ws.rb0;
         a.dev_rb_exp = ws.rb_exp;
         a.dev_nrb = ws.nrb;
-        const bool use_wg = (wg_for() || d_type == T_Q3K) && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
+        const bool use_wg = (wg_for() || d_type == T_Q3K) && d_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
         if (fused) {
             if (d_type == T_IQ4XS) launch_dn_wg<T_IQ4XS, 8, 256, true>(q, a, max_rb);
             else if (d_type == T_Q2_0) launch_dn_wg<T_Q2_0, 8, 256, true>(q, a, max_rb);
@@ -2536,6 +2536,8 @@ bool device_project_all(int gu_type, int d_type,
                 else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
                     if (d_type == T_Q2K) { if constexpr (MT <= 4) launch_dn_wg<T_Q2K, MT, 256>(q, a, max_rb); }
                     else if (d_type == T_Q3K) { if constexpr (MT <= 4) launch_dn_wg<T_Q3K, MT, 256>(q, a, max_rb); }
+                    else if (d_type == T_IQ3S) launch_dn_wg<T_IQ3S, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_IQ3XXS) launch_dn_wg<T_IQ3XXS, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q4K) launch_dn_wg<T_Q4K, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q5K) launch_dn_wg<T_Q5K, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q6K) launch_dn_wg<T_Q6K, MT, 256>(q, a, max_rb);
@@ -2548,6 +2550,9 @@ bool device_project_all(int gu_type, int d_type,
                 else if (d_type == T_Q2_0) launch_dn<T_Q2_0, MT, 256>(q, a, max_rb);
                 else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
                     if (d_type == T_Q2K) { if constexpr (MT <= 4) launch_dn<T_Q2K, MT, 256>(q, a, max_rb); }
+                    else if (d_type == T_IQ3S) launch_dn<T_IQ3S, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_IQ3XXS) launch_dn<T_IQ3XXS, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_IQ2S) launch_dn<T_IQ2S, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q4K) launch_dn<T_Q4K, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q5K) launch_dn<T_Q5K, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q6K) launch_dn<T_Q6K, MT, 256>(q, a, max_rb);
