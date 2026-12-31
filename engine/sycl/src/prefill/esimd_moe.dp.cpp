@@ -461,7 +461,7 @@ struct GArgs {
 // The Qwen4 device plan already contains the pointers and row starts. Passing
 // the 16-expert host arrays as well costs registers in the 64-row kernels.
 template <int F, bool Gate> struct Qwen4Args {
-    static_assert(F == T_IQ4XS || F == T_Q4K || F == T_Q2_0 || F == T_IQ3S || F == T_IQ3XXS);
+    static_assert(F == T_IQ4XS || F == T_Q4K || F == T_Q2_0 || F == T_IQ3S || F == T_IQ3XXS || F == T_IQ2S);
     const int8_t* Xq;
     const float* dx;
     float* Y;
@@ -1016,8 +1016,8 @@ constexpr auto kAl16 = sycl::ext::oneapi::experimental::properties{sycl::ext::on
 
 // bytes of the tables a format gathers from (local memory), and the segments copied from the global table buffer
 template <int F> constexpr int tab_bytes() {
-    return F == T_IQ3S ? 2048 : F == T_IQ3XXS ? 1536 : F == T_IQ2S ? 8192
-         : (F == T_IQ4NL || F == T_IQ4XS || F == T_Q2_0) ? 1024 : 0;   // IQ3XXS: grid 1024 + ksigns 512; K-quants / Q8_0 / Q5_1: pure ALU, 0 table bytes
+    return F == T_IQ3S ? 2048 : F == T_IQ3XXS ? 1536 : F == T_IQ2S ? 0
+         : (F == T_IQ4NL || F == T_IQ4XS || F == T_Q2_0) ? 1024 : 0;   // IQ2S: 8 KB codebook stays in L1/L2 global cache; IQ3XXS: grid 1024 + ksigns 512
 }
 
 template <int F, int MT>
@@ -1126,10 +1126,6 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                 for (int k = 0; k < 1024 / WGT / 64; ++k)
                     slm_block_store<uint32_t, 16>(lt * (1024 / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ3XXS + (lt * (1024 / WGT) + 64 * k) / 4, kAl16), kAl16);
                 slm_block_store<uint32_t, 16>(1024 + lt * (512 / WGT), block_load<uint32_t, 16>(T + O_KSIGNS + lt * (512 / WGT) / 4, kAl16), kAl16);
-            } else if constexpr (F == T_IQ2S) {   // IQ2_S
-#pragma unroll
-                for (int k = 0; k < tab_bytes<F>() / WGT / 64; ++k)
-                    slm_block_store<uint32_t, 16>(lt * (tab_bytes<F>() / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ2S + (lt * (tab_bytes<F>() / WGT) + 64 * k) / 4, kAl16), kAl16);
             } else if constexpr (F == T_Q2_0) {
 #pragma unroll
                 for (int k = 0; k < tab_bytes<F>() / WGT / 64; ++k)
@@ -1285,8 +1281,8 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
 #pragma unroll
                             for (int il = 0; il < 4; ++il) {
                                 simd<uint32_t, 16> idx = ((idw >> (8 * il)) & 0xffu) | ((qhb << (8 - 2 * il)) & 0x300u);
-                                simd<uint32_t, 16> gl = slm_gather<uint32_t, 16>(idx << 3);
-                                simd<uint32_t, 16> gh = slm_gather<uint32_t, 16>((idx << 3) + 4u);
+                                simd<uint32_t, 16> gl = gather<uint32_t, 16>(T + O_IQ2S, idx << 3);
+                                simd<uint32_t, 16> gh = gather<uint32_t, 16>(T + O_IQ2S, (idx << 3) + 4u);
                                 simd<uint32_t, 16> sbyte = (sgw >> (8 * il)) & 0xffu;
                                 simd<uint32_t, 16> vl = apply_signs(gl, sbyte & 0xfu);
                                 simd<uint32_t, 16> vh = apply_signs(gh, sbyte >> 4);
@@ -1448,10 +1444,6 @@ void launch_dn_wg(sycl::queue& q, const GArgs args, int nrowblocks) {
                 for (int k = 0; k < 1024 / WGT / 64; ++k)
                     slm_block_store<uint32_t, 16>(lt * (1024 / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ3XXS + (lt * (1024 / WGT) + 64 * k) / 4, kAl16), kAl16);
                 slm_block_store<uint32_t, 16>(1024 + lt * (512 / WGT), block_load<uint32_t, 16>(T + O_KSIGNS + lt * (512 / WGT) / 4, kAl16), kAl16);
-            } else if constexpr (F == T_IQ2S) {
-#pragma unroll
-                for (int k = 0; k < tab_bytes<F>() / WGT / 64; ++k)
-                    slm_block_store<uint32_t, 16>(lt * (tab_bytes<F>() / WGT) + 64 * k, block_load<uint32_t, 16>(T + O_IQ2S + (lt * (tab_bytes<F>() / WGT) + 64 * k) / 4, kAl16), kAl16);
             } else if constexpr (F == T_IQ4NL || F == T_IQ4XS || F == T_Q2_0) {
                 constexpr uint32_t TOFF = (F == T_Q2_0) ? O_Q2 : O_IQ4;
 #pragma unroll
@@ -1501,7 +1493,7 @@ void launch_dn_wg(sycl::queue& q, const GArgs args, int nrowblocks) {
                         if constexpr (IS_KQ) {
                             decode_kq_ib<F>(We, ro, a.lim, kb >> 3, kb & 7, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, w3_sb, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0, mw1);
                         } else if constexpr (IS_IQ_GRID) {
-                            decode_iq_ib_clamped<F, true>(We, ro, a.lim, T, kb >> 3, kb & 7, d_sb, w0_sb, w1_sb, w2_sb, w3_sb, fr0, fr1, sw0, sw1);
+                            decode_iq_ib_clamped<F, F != T_IQ2S>(We, ro, a.lim, T, kb >> 3, kb & 7, d_sb, w0_sb, w1_sb, w2_sb, w3_sb, fr0, fr1, sw0, sw1);
                         } else if constexpr (F == T_IQ4XS) {
                             const int sb = kb >> 3, ib = kb & 7;
                             const uint32_t P = (uint32_t) sb * 136u;
@@ -2204,7 +2196,7 @@ bool device_project_all(int gu_type, int d_type,
     // Only resident Qwen4 on Battlemage uses this path. Keep short windows,
     // non-work-group kernels and the debug modes on the existing implementation.
     auto ok_fused = [&](int t) {
-        return t == T_IQ4XS || t == T_Q4K || t == T_IQ3S || t == T_IQ3XXS || (kq_i8_enabled() && t == T_Q2_0);
+        return t == T_IQ4XS || t == T_Q4K || t == T_IQ3S || t == T_IQ3XXS || t == T_IQ2S || (kq_i8_enabled() && t == T_Q2_0);
     };
     const bool fused = strata::core::kCompiledGeometry.n_embd == 2048 &&
                        fuse && n_experts == 256 && n_embd == 2048 && n_ff == 512 && mt == 8 &&
@@ -2406,7 +2398,7 @@ bool device_project_all(int gu_type, int d_type,
         a.dev_rb0 = ws.rb0;
         a.dev_rb_exp = ws.rb_exp;
         a.dev_nrb = ws.nrb;
-        const bool use_wg = (wg_for() || gu_type == T_Q3K) && gu_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
+        const bool use_wg = (wg_for() || gu_type == T_Q3K) && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
         if (fused) {
             static std::once_flag announce;
             std::call_once(announce, [] {
@@ -2417,6 +2409,7 @@ bool device_project_all(int gu_type, int d_type,
             if (gu_type == T_IQ4XS) launch_gu_wg<T_IQ4XS, 8, 256, true>(q, a, max_rb, packed, ws.dh);
             else if (gu_type == T_IQ3S) launch_gu_wg<T_IQ3S, 8, 256, true>(q, a, max_rb, packed, ws.dh);
             else if (gu_type == T_IQ3XXS) launch_gu_wg<T_IQ3XXS, 8, 256, true>(q, a, max_rb, packed, ws.dh);
+            else if (gu_type == T_IQ2S) launch_gu_wg<T_IQ2S, 8, 256, true>(q, a, max_rb, packed, ws.dh);
             else if (gu_type == T_Q2_0) launch_gu_wg<T_Q2_0, 8, 256, true>(q, a, max_rb, packed, ws.dh);
             else launch_gu_wg<T_Q4K, 8, 256, true>(q, a, max_rb, packed, ws.dh);
         } else dispatch_mt(mt, [&](auto mtc) {
@@ -2424,7 +2417,7 @@ bool device_project_all(int gu_type, int d_type,
             if (use_wg) {
                 if (gu_type == T_IQ3S) launch_gu_wg<T_IQ3S, MT, 256>(q, a, max_rb);
                 else if (gu_type == T_IQ3XXS) launch_gu_wg<T_IQ3XXS, MT, 256>(q, a, max_rb);
-                else if (gu_type == T_IQ2S) launch_gu<T_IQ2S, MT, 256>(q, a, max_rb);
+                else if (gu_type == T_IQ2S) launch_gu_wg<T_IQ2S, MT, 256>(q, a, max_rb);
                 else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
                     if (gu_type == T_Q2K) { if constexpr (MT <= 4) launch_gu_wg<T_Q2K, MT, 256>(q, a, max_rb); }
                     else if (gu_type == T_Q3K) { if constexpr (MT <= 4) launch_gu_wg<T_Q3K, MT, 256>(q, a, max_rb); }
@@ -2525,11 +2518,12 @@ bool device_project_all(int gu_type, int d_type,
         a.dev_rb0 = ws.rb0;
         a.dev_rb_exp = ws.rb_exp;
         a.dev_nrb = ws.nrb;
-        const bool use_wg = (wg_for() || d_type == T_Q3K) && d_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
+        const bool use_wg = (wg_for() || d_type == T_Q3K) && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
         if (fused) {
             if (d_type == T_IQ4XS) launch_dn_wg<T_IQ4XS, 8, 256, true>(q, a, max_rb);
             else if (d_type == T_IQ3S) launch_dn_wg<T_IQ3S, 8, 256, true>(q, a, max_rb);
             else if (d_type == T_IQ3XXS) launch_dn_wg<T_IQ3XXS, 8, 256, true>(q, a, max_rb);
+            else if (d_type == T_IQ2S) launch_dn_wg<T_IQ2S, 8, 256, true>(q, a, max_rb);
             else if (d_type == T_Q2_0) launch_dn_wg<T_Q2_0, 8, 256, true>(q, a, max_rb);
             else launch_dn_wg<T_Q4K, 8, 256, true>(q, a, max_rb);
         } else dispatch_mt(mt, [&](auto mtc) {
@@ -2542,6 +2536,7 @@ bool device_project_all(int gu_type, int d_type,
                     else if (d_type == T_Q3K) { if constexpr (MT <= 4) launch_dn_wg<T_Q3K, MT, 256>(q, a, max_rb); }
                     else if (d_type == T_IQ3S) launch_dn_wg<T_IQ3S, MT, 256>(q, a, max_rb);
                     else if (d_type == T_IQ3XXS) launch_dn_wg<T_IQ3XXS, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_IQ2S) launch_dn_wg<T_IQ2S, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q4K) launch_dn_wg<T_Q4K, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q5K) launch_dn_wg<T_Q5K, MT, 256>(q, a, max_rb);
                     else if (d_type == T_Q6K) launch_dn_wg<T_Q6K, MT, 256>(q, a, max_rb);
