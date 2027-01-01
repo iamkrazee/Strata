@@ -43,6 +43,9 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/kernels/loop_adapter.hpp"
+#endif
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
@@ -887,6 +890,11 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+#ifdef STRATA_WITH_LOOP
+    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is set)
+    std::string loop_coda = "universal";   ///< --loop-coda universal|compact (dual-coda format)
+#endif
 };
 
 void usage() {
@@ -1035,6 +1043,11 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+#ifdef STRATA_WITH_LOOP
+                 "  --loop-adapter FILE  Looped Qwen4 / Qwen3.8-Flash-Next recurrent adapter (.safetensors)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; 2..3 for dual-coda)\n"
+                 "  --loop-coda SET      dual-coda coda LoRA set: universal (default) or compact\n"
+#endif
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2320,6 +2333,11 @@ int main(int argc, char **argv) try {
         }
         else if (a == "--draft-conf") { o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0); o.draft_conf_set = true; }
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+#ifdef STRATA_WITH_LOOP
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
+#endif
         else if (a == "--sycl-spills") o.sycl_spills = true;
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
@@ -3623,6 +3641,22 @@ int main(int argc, char **argv) try {
             return 2;
         }
     }
+#ifdef STRATA_WITH_LOOP
+    if (!o.loop_adapter.empty()) {
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string lsum, lerr;
+        strata::kernels::loop_adapter_set_coda(o.loop_coda);
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, 0.0f, g.n_layers, g.n_embd, g.hc, lsum, lerr)) {
+            std::fprintf(stderr, "strata generate: loop adapter: %s\n", lerr.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: loop adapter loaded: %s\n", lsum.c_str());
+        if (o.conversation_cache_mib != 0) {
+            std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off\n");
+            o.conversation_cache_mib = 0;
+        }
+    }
+#endif
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);

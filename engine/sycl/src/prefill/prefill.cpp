@@ -17,6 +17,9 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/core/tap_plan.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/kernels/loop_adapter.hpp"
+#endif
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/workload_trace.hpp"
@@ -4677,7 +4680,46 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 ? xe_sync_layers_env
                 : ((T >= 1024 && strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage) ? 4 : 0);
 #endif
+#ifdef STRATA_WITH_LOOP
+        const bool loop_on = strata::kernels::loop_adapter().loaded();
+        const std::vector<strata::kernels::LoopStep> loop_sched =
+            loop_on ? strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, false)
+                    : std::vector<strata::kernels::LoopStep>{};
+        float *loop_anchor = nullptr, *loop_mprev = nullptr, *loop_cd_flag = nullptr;
+        if (loop_on) {
+            const auto& la = strata::kernels::loop_adapter();
+            loop_anchor = sycl::malloc_device<float>((size_t) T * D, *m.cs);
+            loop_mprev = sycl::malloc_device<float>((size_t) T * D, *m.cs);
+            loop_cd_flag = sycl::malloc_device<float>((size_t) T, *m.cs);
+            std::vector<float> om((size_t) T, 0.0f);
+            bool in_th = false;
+            strata::kernels::loop_cd_fill_omega(tokens + c0, T, la.cd_omega, la.cd_thinking, la.think_start_id,
+                                                la.think_end_id, in_th, om.data());
+            m.cs->memcpy(loop_cd_flag, om.data(), (size_t) T * sizeof(float)).wait();
+        }
+        auto loop_free_chunk = [&]() {
+            if (loop_anchor) { m.cs->wait(); sycl::free(loop_anchor, *m.cs); loop_anchor = nullptr; }
+            if (loop_mprev) { sycl::free(loop_mprev, *m.cs); loop_mprev = nullptr; }
+            if (loop_cd_flag) { sycl::free(loop_cd_flag, *m.cs); loop_cd_flag = nullptr; }
+        };
+        const size_t loop_iters = loop_on ? loop_sched.size() : (size_t) (LE - LB);
+        for (size_t loop_idx = 0; loop_idx < loop_iters; ++loop_idx) {
+            const int64_t l = loop_on ? loop_sched[loop_idx].layer : (LB + (int64_t) loop_idx);
+            const int loop_pass = loop_on ? loop_sched[loop_idx].pass : 0;
+            if (loop_on) {
+                const auto& stp = loop_sched[loop_idx];
+                if (stp.gdn_slot >= 0) gdn_index = stp.gdn_slot;
+                if (stp.qsa_slot >= 0) qsa_index = stp.qsa_slot;
+                if (stp.save_anchor_before) m.cs->memcpy(loop_anchor, m.R, (size_t) T * D * sizeof(float));
+                if (stp.run_workspace_entry)
+                    strata::kernels::loop_workspace_entry(loop_anchor, loop_mprev, m.R, stp.pass - 1, (int) T, m.cs);
+                if (stp.run_cross_pass_mixer)
+                    strata::kernels::loop_cross_pass_mixer(m.R, loop_mprev, m.R, stp.pass - 1, stp.core_step, (int) T,
+                                                           m.cs);
+            }
+#else
         for (int64_t l = LB; l < LE; ++l) {
+#endif
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             workload_trace::ContextGuard layer_context(p0, T, l);
             workload_trace::Scope layer_trace("prefill.layer", cs, T);
@@ -8361,6 +8403,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 }
                 if (combine_pending && !combined)
                     moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+#ifdef STRATA_WITH_LOOP
+                if (loop_on && strata::kernels::loop_adapter().dual_coda && !combined) {
+                    strata::kernels::loop_lora_add_gated(
+                        m.mixed, (int) N, m.bo, (int) N, loop_pass, l,
+                        half == 0 ? strata::kernels::LoopTarget::kAttn : strata::kernels::LoopTarget::kMlp,
+                        (int) T, m.cs, loop_cd_flag);
+                }
+#endif
                 if (combined) {
                     normed = true;
                 } else if (wnn && cv_fused) {
@@ -8476,11 +8526,25 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
+                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0
+#ifdef STRATA_WITH_LOOP
+                    && (!loop_on || strata::kernels::loop_tap_pass(loop_sched[loop_idx], strata::kernels::loop_adapter(), false))
+#endif
+                )   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
             }
+#ifdef STRATA_WITH_LOOP
+            if (loop_on) {
+                const auto& stp = loop_sched[loop_idx];
+                if (stp.save_anchor_after) m.cs->memcpy(loop_anchor, m.R, (size_t) T * D * sizeof(float));
+                if (stp.save_mprev_after) m.cs->memcpy(loop_mprev, m.R, (size_t) T * D * sizeof(float));
+            }
+#endif
         }
+#ifdef STRATA_WITH_LOOP
+        loop_free_chunk();
+#endif
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (issuer.joinable()) {
             issuer.join();

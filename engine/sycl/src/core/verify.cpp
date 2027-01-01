@@ -29,6 +29,9 @@
 #include "strata/core/batch_telemetry.hpp"
 #endif
 #include "strata/core/verify.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/kernels/loop_adapter.hpp"
+#endif
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/verify_env.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -1377,7 +1380,12 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
+#ifdef STRATA_WITH_LOOP
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval));
+#else
     const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+#endif
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
 #ifdef STRATA_Q4_LITE
@@ -1535,6 +1543,13 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
 #endif
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); tok_pos_ = b.take<int32_t>(T); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+#ifdef STRATA_WITH_LOOP
+        if (strata::kernels::loop_adapter().loaded()) {
+            R_anchor_ = b.take<float>(T * HC * N);
+            R_mprev_ = b.take<float>(T * HC * N);
+            d_cd_omega_ = b.take<float>((T + 3u) & ~3u);
+        }
+#endif
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
@@ -2080,7 +2095,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     }
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
+#ifdef STRATA_WITH_LOOP
+    const bool loop_on = loop_adapter().loaded();
+    const std::vector<LoopStep> loop_sched =
+        loop_on ? build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false) : std::vector<LoopStep>{};
+    auto pre = [&](int64_t l, int grp, int pass = 0, int64_t gdn_slot = -1, int64_t qsa_slot = -1,
+                   bool pend_ovr = false, bool has_pend_ovr = false) -> bool {
+#else
     auto pre = [&](int64_t l, int grp) -> bool {
+#endif
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
         strata::workload_trace::ContextGuard layer_context(strata::workload_trace::context.position, n, l);
@@ -2099,7 +2122,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
+#ifdef STRATA_WITH_LOOP
+        bool pending = has_pend_ovr ? pend_ovr : (l > 0 && !cvec().covers(l - 1));
+#else
         bool pending = l > 0 && !cvec().covers(l - 1);
+#endif
         if (l == 1 && ple_on) {
             if (grp == 0) {
                 // #6357: a device-planned window must also wait for this window's PLE rows
@@ -2369,7 +2396,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
+#ifdef STRATA_WITH_LOOP
+                const int64_t gi = (gdn_slot >= 0) ? gdn_slot : gdn_idx[(size_t) l];
+#else
                 const int64_t gi = gdn_idx[(size_t) l];
+#endif
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
@@ -2602,7 +2633,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #endif
             } else {
                 // ======================= QSA =======================
+#ifdef STRATA_WITH_LOOP
+                const int64_t qi = (qsa_slot >= 0) ? qsa_slot : qsa_idx[(size_t) l];
+#else
                 const int64_t qi = qsa_idx[(size_t) l];
+#endif
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -3120,6 +3155,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             return false;
         }
         stamp(l, 16, grp);
+#ifdef STRATA_WITH_LOOP
+        if (loop_on && loop_adapter().dual_coda) {
+            loop_lora_add_gated(mixed_ + tb * N, (int) N, bo_ + tb * N, (int) N, pass, l, LoopTarget::kAttn, n, cs,
+                                d_cd_omega_ + tb);
+        }
+#endif
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
@@ -3505,7 +3546,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     }();
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
+#ifdef STRATA_WITH_LOOP
+    auto post = [&](int64_t l, int grp, int pass = 0, bool tap_ok = true, bool mat_after = false) -> bool {
+#else
     auto post = [&](int64_t l, int grp) -> bool {
+#endif
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
         strata::workload_trace::ContextGuard layer_context(strata::workload_trace::context.position, n, l);
@@ -3779,10 +3824,20 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
             }
         }
+#ifdef STRATA_WITH_LOOP
+        if (loop_on && loop_adapter().dual_coda) {
+            loop_lora_add_gated(mixed_ + tb * N, (int) N, bo_ + tb * N, (int) N, pass, l, LoopTarget::kMlp, n, cs,
+                                d_cd_omega_ + tb);
+        }
+#endif
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
+#ifdef STRATA_WITH_LOOP
+        if (tap_ok && tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+#else
         if (tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+#endif
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of the hc streams,
             // all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -3792,6 +3847,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
         if (auto audit = routing_audits.find(this); audit != routing_audits.end())
             cs->memcpy(audit->second->slot(l, grp), pl, (size_t)plan_i32_ * sizeof(int32_t));
+#endif
+#ifdef STRATA_WITH_LOOP
+        if (loop_on) {
+            if (mat_after) {
+                if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+                else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                if (pass == 0 && cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            }
+        } else
 #endif
         if (l == g.n_layers - 1) {
             if (!fuse_head_gr) {
@@ -3805,6 +3869,37 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         return true;
     };
 
+#ifdef STRATA_WITH_LOOP
+    if (loop_on) {
+        const LoopAdapter& la = loop_adapter();
+        for (size_t idx = 0; idx < loop_sched.size(); ++idx) {
+            const LoopStep& stp = loop_sched[idx];
+            if (stp.save_anchor_before) {
+                cs->memcpy(R_anchor_, R_, (size_t) T * HC * N * sizeof(float));
+            }
+            if (stp.run_workspace_entry) {
+                loop_workspace_entry(R_anchor_, R_mprev_, R_, stp.pass - 1, T, cs);
+            }
+            if (stp.run_cross_pass_mixer) {
+                loop_cross_pass_mixer(R_, R_mprev_, R_, stp.pass - 1, stp.core_step, T, cs);
+            }
+            for (int grp = 0; grp < G; ++grp) {
+                if (!pre(stp.layer, grp, stp.pass, stp.gdn_slot, stp.qsa_slot, stp.pending_before, true)) return false;
+            }
+            const bool tap_ok = loop_tap_pass(stp, la, false);
+            for (int grp = 0; grp < G; ++grp) {
+                if (!post(stp.layer, grp, stp.pass, tap_ok, stp.materialize_after)) return false;
+            }
+            if (stp.save_anchor_after) {
+                cs->memcpy(R_anchor_, R_, (size_t) T * HC * N * sizeof(float));
+            }
+            if (stp.save_mprev_after) {
+                cs->memcpy(R_mprev_, R_, (size_t) T * HC * N * sizeof(float));
+            }
+        }
+    } else
+#endif
+    {
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
     for (int64_t l = lb_; l < le_; ++l)
@@ -3816,6 +3911,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    }
 #ifdef STRATA_Q4_LITE
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = (hand_out_local_ != nullptr ? hand_out_local_ : hand_out_) + (size_t) hrow0 * HB;
@@ -4392,9 +4488,17 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
             return value && value[0] == '1';
         }();
         bool gdn_batched = false;
+#ifdef STRATA_WITH_LOOP
+        if (!strata::kernels::loop_adapter().loaded() && strata::kernels::qwen4_xe2_w3_gdn_commit_all(commit_, cs_)) {
+#else
         if (strata::kernels::qwen4_xe2_w3_gdn_commit_all(commit_, cs_)) {
+#endif
             gdn_batched = true;
+#ifdef STRATA_WITH_LOOP
+        } else if (!strata::kernels::loop_adapter().loaded() && batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
+#else
         } else if (batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
+#endif
             qwen4_bmg::verify(cs_->get_device())) {
             int n_gdn = 0;
             for (int64_t l = lb_; l < le_ && ok; ++l) {
@@ -4444,6 +4548,48 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
                 qsa_batched = true;
             }
         }
+#ifdef STRATA_WITH_LOOP
+        const std::vector<LoopStep> commit_sched =
+            loop_adapter().loaded() ? build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false)
+                                    : std::vector<LoopStep>{};
+        if (loop_adapter().loaded()) {
+            for (size_t ci = 0; ci < commit_sched.size() && ok; ++ci) {
+                const LoopStep& stp = commit_sched[ci];
+                const int64_t l = stp.layer;
+                const LayerView v(*wt_, l);
+                if (!is_qsa_layer(g, l)) {
+                    const int64_t gi = stp.gdn_slot;
+                    const WeightRef* wnm = need(v, "ssm_norm.weight", err);
+                    if (!wnm) { ok = false; break; }
+                    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    const float* qkv = qkv_L_ + (size_t) gi * MT * C;
+                    gdn_conv_commit(conv, qkv, (int) C, commit_, cs);
+                    gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C, (int) C,
+                                        gate_L_ + (size_t) gi * MT * HV, beta_L_ + (size_t) gi * MT * HV, z_,
+                                        (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV,
+                                        (int) MT, commit_, cs, (int) MT);
+                } else {
+                    const int64_t qi = stp.qsa_slot;
+                    const QsaState& st = ss.qsa_states[qi];
+                    const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
+                    if (!wikn) { ok = false; break; }
+                    copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs);
+                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    if (!g_no_batch_kv) {
+                        native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
+                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                        rope_scaling(), cs);
+                    } else {
+                        for (int64_t t = 0; t < MT; ++t)
+                            native_qsa_indexer_append(idx_raw_L_ + (size_t) (qi * MT + t) * ID, commit_ + 2 + t, 0,
+                                                      (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                      rope_scaling(), cs);
+                    }
+                }
+            }
+        } else
+#endif
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
@@ -4550,6 +4696,15 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
     }
+#ifdef STRATA_WITH_LOOP
+    if (const LoopAdapter& la = loop_adapter(); la.loaded() && d_cd_omega_ != nullptr) {
+        if (pos0 == 0) loop_in_think_ = false;
+        std::vector<float> om((size_t) T, 0.0f);
+        loop_in_think_ = loop_cd_fill_omega(tokens, T, la.cd_omega, la.cd_thinking, la.think_start_id, la.think_end_id,
+                                            loop_in_think_, om.data());
+        cs_->memcpy(d_cd_omega_, om.data(), (size_t) T * sizeof(float));
+    }
+#endif
     *(volatile uint32_t*) h_seq_ = 0;
     for (int _i = 1; _i <= 8; ++_i) ((volatile uint32_t*) h_seq_)[_i] = 0;   /* + the payload tags/checksums */
     *(volatile uint32_t*) h_flag_ = 0;
@@ -4680,7 +4835,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
-#ifdef STRATA_Q4_LITE
+#ifdef STRATA_WITH_LOOP
+    if (!loop_adapter().loaded() && !gdn_history_ && !gdn_single_ && !gdn_tiled_ &&
+        strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && ss.gdn_state != nullptr) {
+#elif defined(STRATA_Q4_LITE)
     if (!gdn_history_ && !gdn_single_ && !gdn_tiled_ &&
         strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && ss.gdn_state != nullptr) {
 #else
