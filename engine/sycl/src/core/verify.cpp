@@ -31,6 +31,7 @@
 #include "strata/core/verify.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+namespace strata::kernels { bool loop_request_bypass(); }
 #endif
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/verify_env.hpp"
@@ -2096,7 +2097,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
 #ifdef STRATA_WITH_LOOP
-    const bool loop_on = loop_adapter().loaded();
+    const bool loop_on = loop_adapter().loaded() && !strata::kernels::loop_request_bypass();
     const std::vector<LoopStep> loop_sched =
         loop_on ? build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false) : std::vector<LoopStep>{};
     auto pre = [&](int64_t l, int grp, int pass = 0, int64_t gdn_slot = -1, int64_t qsa_slot = -1,
@@ -4491,13 +4492,13 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
         }();
         bool gdn_batched = false;
 #ifdef STRATA_WITH_LOOP
-        if (!strata::kernels::loop_adapter().loaded() && strata::kernels::qwen4_xe2_w3_gdn_commit_all(commit_, cs_)) {
+        if (!(strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_request_bypass()) && strata::kernels::qwen4_xe2_w3_gdn_commit_all(commit_, cs_)) {
 #else
         if (strata::kernels::qwen4_xe2_w3_gdn_commit_all(commit_, cs_)) {
 #endif
             gdn_batched = true;
 #ifdef STRATA_WITH_LOOP
-        } else if (!strata::kernels::loop_adapter().loaded() && batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
+        } else if (!(strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_request_bypass()) && batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
 #else
         } else if (batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
 #endif
@@ -4551,10 +4552,11 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
             }
         }
 #ifdef STRATA_WITH_LOOP
+        const bool commit_loop_on = loop_adapter().loaded() && !strata::kernels::loop_request_bypass();
         const std::vector<LoopStep> commit_sched =
-            loop_adapter().loaded() ? build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false)
-                                    : std::vector<LoopStep>{};
-        if (loop_adapter().loaded()) {
+            commit_loop_on ? build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false)
+                           : std::vector<LoopStep>{};
+        if (commit_loop_on) {
             for (size_t ci = 0; ci < commit_sched.size() && ok; ++ci) {
                 const LoopStep& stp = commit_sched[ci];
                 const int64_t l = stp.layer;
@@ -4699,7 +4701,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
     }
 #ifdef STRATA_WITH_LOOP
-    if (const LoopAdapter& la = loop_adapter(); la.loaded() && d_cd_omega_ != nullptr) {
+    if (const LoopAdapter& la = loop_adapter(); la.loaded() && !strata::kernels::loop_request_bypass() && d_cd_omega_ != nullptr) {
         if (pos0 == 0) loop_in_think_ = false;
         std::vector<float> om((size_t) T, 0.0f);
         // Do NOT mutate loop_in_think_ from speculative drafts; commit() advances it on kept tokens only.
@@ -4839,7 +4841,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
 #ifdef STRATA_WITH_LOOP
-    if (!loop_adapter().loaded() && !gdn_history_ && !gdn_single_ && !gdn_tiled_ &&
+    if (!(loop_adapter().loaded() && !strata::kernels::loop_request_bypass()) && !gdn_history_ && !gdn_single_ && !gdn_tiled_ &&
         strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && ss.gdn_state != nullptr) {
 #elif defined(STRATA_Q4_LITE)
     if (!gdn_history_ && !gdn_single_ && !gdn_tiled_ &&
@@ -5793,7 +5795,7 @@ bool Verifier::commit(int n_keep, std::string &err) try {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
 #ifdef STRATA_WITH_LOOP
-    if (const auto& la = strata::kernels::loop_adapter(); la.loaded() && d_cd_omega_ != nullptr) {
+    if (const auto& la = strata::kernels::loop_adapter(); la.loaded() && !strata::kernels::loop_request_bypass() && d_cd_omega_ != nullptr) {
         loop_in_think_ = strata::kernels::loop_think_state_after(
             h_tok_, n_keep, la.think_start_id, la.think_end_id, loop_in_think_);
     }

@@ -19,6 +19,7 @@
 #include "strata/core/tap_plan.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+namespace strata::kernels { bool loop_request_bypass(); }
 #endif
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/qwen4_xe2_w3.hpp"
@@ -4681,7 +4682,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 : ((T >= 1024 && strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage) ? 4 : 0);
 #endif
 #ifdef STRATA_WITH_LOOP
-        const bool loop_on = strata::kernels::loop_adapter().loaded();
+        const bool loop_on = strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_request_bypass();
         const std::vector<strata::kernels::LoopStep> loop_sched =
             loop_on ? strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, false)
                     : std::vector<strata::kernels::LoopStep>{};

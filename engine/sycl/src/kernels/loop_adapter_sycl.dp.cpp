@@ -1029,6 +1029,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
 // ================================ PUBLIC API ================================
 
+namespace {
+bool g_req_bypass = false;
+}
+
+void loop_set_request_bypass(bool bypass) { g_req_bypass = bypass; }
+bool loop_request_bypass() { return g_req_bypass; }
+
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {

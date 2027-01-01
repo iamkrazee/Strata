@@ -45,6 +45,7 @@
 #include "strata/core/geometry.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+namespace strata::kernels { void loop_set_request_bypass(bool bypass); }
 #endif
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -11292,11 +11293,18 @@ int main(int argc, char **argv) try {
                 }
             // experts= (#5012): every routed layer-expert pair the cache could hold (n_layers x n_expert, the MTP block not
             // counted: 48 x 512 = 24576 on Qwen3.8-Flash-Next), so the Monitor shows expert_slots / experts
+#ifdef STRATA_WITH_LOOP
+            const std::string loop_info = strata::kernels::loop_adapter().loaded()
+                ? (" loop_passes=" + std::to_string(strata::kernels::loop_adapter().num_passes))
+                : std::string();
+#else
+            const std::string loop_info;
+#endif
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
-                        "conversation_cache_min_free_mib=%lld tail_role_token=%lld vram_elastic=%d%s engine=" STRATA_VERSION "\n",
+                        "conversation_cache_min_free_mib=%lld tail_role_token=%lld vram_elastic=%d%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -11310,7 +11318,9 @@ int main(int argc, char **argv) try {
                         (long long) o.conversation_cache_min_free_mib, (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " batch_groups=" + std::to_string(o.batch_groups > 0 ? o.batch_groups : 1) +
-                                       " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0)).c_str() : "");
+                                       " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0)).c_str() : "",
+                        loop_info.c_str()
+                        );
             // N7: structured start summary + health warnings (stderr, immediately before READY).
             {
                 const std::string real_drafter = use_df2 ? "dflash2" : use_mtp ? "mtp" :
@@ -12817,6 +12827,11 @@ int main(int argc, char **argv) try {
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+#ifdef STRATA_WITH_LOOP
+            const auto& req_la = strata::kernels::loop_adapter();
+            int req_loop_passes = req_la.loaded() ? req_la.num_passes : 1;
+            bool req_loop_passes_set = false;
+#endif
             // SYCL port: logprobs=K (0..20) - after each "T id" an "LP logprob id:logprob ..." line with the token's
             // log-probability and the K most likely tokens', from the verify window's head logits (before sampling,
             // penalties and temperature). -1 (absent): no LP lines; a server that does not ask never sees one.
@@ -12849,6 +12864,10 @@ int main(int argc, char **argv) try {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+#ifdef STRATA_WITH_LOOP
+                    else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
+                    else if (key == "loop_cd_omega" || key == "loop_cd_thinking") {}   // accepted for server parity
+#endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
@@ -13357,6 +13376,30 @@ int main(int argc, char **argv) try {
                 cvec_cached = want_cvec;
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+#ifdef STRATA_WITH_LOOP
+            if (req_loop_passes_set) {
+                if (!req_la.loaded()) {
+                    if (req_loop_passes != 1) {
+                        std::printf("ERR loop_passes: engine was started without --loop-adapter (only 1 is valid, got %d)\n", req_loop_passes);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                } else if (req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
+                    std::printf("ERR loop_passes: expected 1 (bypass) or %d (loaded), got %d\n", req_la.num_passes, req_loop_passes);
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            if (req_la.loaded()) {
+                static int loop_passes_cached = -1;
+                if (req_loop_passes != loop_passes_cached) {
+                    live_ok = false;
+                    checks.clear();
+                    loop_passes_cached = req_loop_passes;
+                }
+                strata::kernels::loop_set_request_bypass(req_loop_passes <= 1);
+            }
+#endif
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
