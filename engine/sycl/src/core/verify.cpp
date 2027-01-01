@@ -131,6 +131,9 @@ bool sycl_mirror_adapt() {
     return enabled;
 }
 bool sycl_no_graph_on() {
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_request_bypass()) return true;
+#endif
     const char* v = std::getenv("STRATA_SYCL_NO_GRAPH");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
