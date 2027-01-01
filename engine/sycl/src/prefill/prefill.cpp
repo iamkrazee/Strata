@@ -8369,9 +8369,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (!wnn) return false;
                 }
                 bool combined = false;
+#ifdef STRATA_WITH_LOOP
+                const bool loop_dual_block = loop_on && strata::kernels::loop_adapter().dual_coda;
+#else
+                const bool loop_dual_block = false;
+#endif
 #ifdef STRATA_HAS_QWEN4_GDN_C16
                 if constexpr (N == 2048 && K == 8 && HC == 4) {
-                    if (combine_pending && (half_down || is_q4s_layout()) && wnn && !cv_fused && (ldx <= 0 || ldx % 2 == 0) &&
+                    if (!loop_dual_block && combine_pending && (half_down || is_q4s_layout()) && wnn && !cv_fused && (ldx <= 0 || ldx % 2 == 0) &&
                         ((reinterpret_cast<uintptr_t>(m.Dm) | reinterpret_cast<uintptr_t>(m.shared)) & 15u) == 0 &&
                         ((reinterpret_cast<uintptr_t>(m.R) | reinterpret_cast<uintptr_t>(wnn->data)) & 7u) == 0 &&
                         ((reinterpret_cast<uintptr_t>(m.xn16) | reinterpret_cast<uintptr_t>(m.xn16_lo)) & 3u) == 0) {
@@ -8394,7 +8399,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                 }
 #endif
-                if (combine_pending && !combined && wnn && !cv_fused) {
+                if (!loop_dual_block && combine_pending && !combined && wnn && !cv_fused) {
                     const bmg_gdn_residual::WriteNorm out{
                         m.R, m.inj, HC, static_cast<const float*>(wnn->data), EPS, m.grs,
                         m.xn16, m.xn16_lo, ldx > 0 ? ldx : D};

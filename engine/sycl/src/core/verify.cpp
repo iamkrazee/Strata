@@ -2123,7 +2123,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
 #ifdef STRATA_WITH_LOOP
-        bool pending = has_pend_ovr ? pend_ovr : (l > 0 && !cvec().covers(l - 1));
+        bool pending = has_pend_ovr ? (pend_ovr && !cvec().covers(l - 1)) : (l > 0 && !cvec().covers(l - 1));
 #else
         bool pending = l > 0 && !cvec().covers(l - 1);
 #endif
@@ -3853,7 +3853,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             if (mat_after) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
                 else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                if (pass == 0 && cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+                if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            } else if (cvec().covers(l)) {
+                cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
             }
         } else
 #endif
@@ -4700,8 +4702,9 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     if (const LoopAdapter& la = loop_adapter(); la.loaded() && d_cd_omega_ != nullptr) {
         if (pos0 == 0) loop_in_think_ = false;
         std::vector<float> om((size_t) T, 0.0f);
-        loop_in_think_ = loop_cd_fill_omega(tokens, T, la.cd_omega, la.cd_thinking, la.think_start_id, la.think_end_id,
-                                            loop_in_think_, om.data());
+        // Do NOT mutate loop_in_think_ from speculative drafts; commit() advances it on kept tokens only.
+        (void) loop_cd_fill_omega(tokens, T, la.cd_omega, la.cd_thinking, la.think_start_id, la.think_end_id,
+                                  loop_in_think_, om.data());
         cs_->memcpy(d_cd_omega_, om.data(), (size_t) T * sizeof(float));
     }
 #endif
@@ -5789,6 +5792,12 @@ bool Verifier::commit(int n_keep, std::string &err) try {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+#ifdef STRATA_WITH_LOOP
+    if (const auto& la = strata::kernels::loop_adapter(); la.loaded() && d_cd_omega_ != nullptr) {
+        loop_in_think_ = strata::kernels::loop_think_state_after(
+            h_tok_, n_keep, la.think_start_id, la.think_end_id, loop_in_think_);
+    }
+#endif
     if (last_t_ == 1 && one_token_self_commit() && !self_commit_off_) {
         // a one-token window has advanced the state itself (record_window): no commit graph
         strata::kernels::qwen4_xe2_w3_gdn_note_commit(last_pos0_ + n_keep);

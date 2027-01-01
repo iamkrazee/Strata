@@ -894,6 +894,10 @@ struct Options {
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is set)
     std::string loop_coda = "universal";   ///< --loop-coda universal|compact (dual-coda format)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F
+    bool loop_cd_thinking = false;         ///< --loop-cd-thinking
+    int32_t loop_think_start_id = 248068;  ///< --loop-cd-think-ids START END
+    int32_t loop_think_end_id = 248069;
 #endif
 };
 
@@ -2337,6 +2341,12 @@ int main(int argc, char **argv) try {
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
+        else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
+        else if (a == "--loop-cd-think-ids") {
+            o.loop_think_start_id = (int32_t) std::atoi(next("--loop-cd-think-ids"));
+            o.loop_think_end_id = (int32_t) std::atoi(next("--loop-cd-think-ids"));
+        }
 #endif
         else if (a == "--sycl-spills") o.sycl_spills = true;
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
@@ -3646,7 +3656,9 @@ int main(int argc, char **argv) try {
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         std::string lsum, lerr;
         strata::kernels::loop_adapter_set_coda(o.loop_coda);
-        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, 0.0f, g.n_layers, g.n_embd, g.hc, lsum, lerr)) {
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                lsum, lerr, o.loop_cd_thinking, o.loop_think_start_id,
+                                                o.loop_think_end_id)) {
             std::fprintf(stderr, "strata generate: loop adapter: %s\n", lerr.c_str());
             return 2;
         }
